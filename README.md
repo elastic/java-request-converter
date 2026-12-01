@@ -12,6 +12,14 @@ The converter does not work on its own, it relies on the common [request-convert
 The common request-converter is a node library, so the easier way to use both libraries is to write a simple js/typescript script which calls the request-converter first and then calls the java request converter .jar.
 A full example of a javascript script is provided in this repo at [usage.js](usage/usage.js)
 
+### Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | Converted. The Java code is on stdout. |
+| 1 | The conversion failed, for example because the request does not fit the endpoint. |
+| 2 | The Java client has no method for the endpoint, so no example can exist. stderr says which endpoint. |
+
 ## Full Example
 
 First of all generate the jar file by running `gradle jar`.

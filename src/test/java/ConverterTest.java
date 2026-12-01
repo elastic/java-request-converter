@@ -18,12 +18,34 @@
  */
 
 import org.example.RequestConverter;
+import org.example.UnsupportedEndpointException;
 import org.junit.Assert;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 
 public class ConverterTest {
+
+    @Test
+    public void unsupportedEndpoint() {
+        // no such subclient, and no such method on the main client
+        for (String api : new String[]{"no_such_namespace.get", "indices.no_such_api", "no_such_api"}) {
+            String req = "[{\"api\":\"" + api + "\",\"body\":{}}]";
+            UnsupportedEndpointException e = Assertions.assertThrows(UnsupportedEndpointException.class,
+                () -> new RequestConverter().convertToDsl(req, false, "http://localhost:9200/"));
+            Assertions.assertEquals(api, e.api());
+        }
+    }
+
+    @Test
+    public void invalidRequestIsNotUnsupported() {
+        // the endpoint exists, the request body does not fit it
+        String req = "[{\"api\":\"indices.create\",\"params\":{\"index\":\"i\"},\"body\":{\"settings\":42}}]";
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+            () -> new RequestConverter().convertToDsl(req, false, "http://localhost:9200/"));
+        Assertions.assertFalse(e instanceof UnsupportedEndpointException);
+    }
 
     @Test
     public void skippedFieldPlusEnumParam() {

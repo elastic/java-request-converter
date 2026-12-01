@@ -21,6 +21,9 @@ package org.example;
 
 public class Main {
 
+    // Exit status when the Java client has no method for the endpoint. Any other failure exits with 1.
+    static final int UNSUPPORTED_ENDPOINT = 2;
+
     // First param: request list
     // Second param: boolean complete
     // Third param: elastic server url
@@ -39,6 +42,11 @@ public class Main {
             elasticUrl = args[2];
         }
         RequestConverter converter = new RequestConverter();
-        System.out.println(converter.convertToDsl(requests, complete, elasticUrl));
+        try {
+            System.out.println(converter.convertToDsl(requests, complete, elasticUrl));
+        } catch (UnsupportedEndpointException e) {
+            System.err.println(e.getMessage());
+            System.exit(UNSUPPORTED_ENDPOINT);
+        }
     }
 }
