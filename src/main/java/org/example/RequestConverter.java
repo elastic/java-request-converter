@@ -121,13 +121,13 @@ public class RequestConverter {
                     methodName = snakeToCamel(apiPath[1]);
 
                     // identifying the subclient
-                    Class subclient = identifySubClient(clientName);
+                    Class subclient = identifySubClient(clientName, apiName);
 
                     // identifying the method
-                    javaRequest = identifyRequest(methodName, subclient);
+                    javaRequest = identifyRequest(methodName, subclient, apiName);
                 } else {
                     // direct call, simply identifying the method
-                    javaRequest = identifyRequest(snakeToCamel(apiName), ElasticsearchClient.class);
+                    javaRequest = identifyRequest(snakeToCamel(apiName), ElasticsearchClient.class, apiName);
                     methodName = snakeToCamel(apiName);
                 }
 
@@ -149,6 +149,8 @@ public class RequestConverter {
 
                 convertionResults.add(buildDslString(instance, clientName, methodName, elasticsearchUrl));
             }
+        } catch (UnsupportedEndpointException e) {
+            throw e;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -340,14 +342,14 @@ public class RequestConverter {
         }
     }
 
-    private Optional<Class<?>> identifyRequest(String name, Class client) {
+    private Optional<Class<?>> identifyRequest(String name, Class client, String apiName) {
 
         List<Method> methods = Arrays.stream(client.getMethods())
             .filter(m -> m.getName().equals(name))
             .toList();
 
         if (methods.isEmpty()) {
-            throw new RuntimeException("No request found for name: " + name);
+            throw new UnsupportedEndpointException(apiName);
         }
 
         // if no request is found, it could be an API like "info" which has no parameter
@@ -358,13 +360,13 @@ public class RequestConverter {
             .findFirst();
     }
 
-    private Class identifySubClient(String name) {
+    private Class identifySubClient(String name, String apiName) {
         Class<?> subClient = Arrays.stream(ElasticsearchClient.class.getMethods())
             .filter(m -> m.getName().equals(name))
             .map(Method::getReturnType)
             .filter(c -> Objects.nonNull(c.getSuperclass()) && c.getSuperclass().equals(ApiClient.class))
             .findFirst()
-            .orElseThrow(() -> new RuntimeException("No subclient found for name: " + name));
+            .orElseThrow(() -> new UnsupportedEndpointException(apiName));
 
         return subClient;
     }
