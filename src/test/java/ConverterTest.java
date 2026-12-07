@@ -62,6 +62,63 @@ public class ConverterTest {
         Assert.assertEquals(expected.trim(), response);
     }
 
+    @Test
+    public void enumsByJsonValueAndAlias() {
+        // "s" and "dpr" are aliases, and the list comes as one comma separated string
+        String req = "[{\"api\":\"cat.ml_jobs\",\"query\":{\"h\":\"id,s,dpr,mb\"},\"body\":{}}]";
+        String response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/");
+        Assertions.assertTrue(response.contains("CatAnomalyDetectorColumn.Id"), response);
+        Assertions.assertTrue(response.contains("CatAnomalyDetectorColumn.State"), response);
+        Assertions.assertTrue(response.contains("CatAnomalyDetectorColumn.DataProcessedRecords"), response);
+        Assertions.assertTrue(response.contains("CatAnomalyDetectorColumn.ModelBytes"), response);
+
+        // a JSON value that isn't the constant's name
+        req = "[{\"api\":\"inference.put\",\"params\":{\"task_type\":\"chat_completion\"," +
+              "\"inference_id\":\"x\"},\"body\":{\"service\":\"llama\",\"service_settings\":{}}}]";
+        response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/");
+        Assertions.assertTrue(response.contains("TaskType.ChatCompletion"), response);
+    }
+
+    @Test
+    public void stringsAreEscaped() {
+        String req = """
+            [{"api":"ingest.put_pipeline","params":{"id":"p"},
+              "body":{"description":"say \\"hi\\" a\\\\nb","processors":[]}}]
+            """;
+        String response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/");
+        // a quote, and a backslash followed by n, stay what they are
+        Assertions.assertTrue(response.contains("""
+            .description("say \\"hi\\" a\\\\nb")"""), response);
+    }
+
+    @Test
+    public void textBlockHasNoTrailingNewline() {
+        String req = """
+            [{"api":"sql.query","body":{"query":"SELECT 1\\nFROM \\"t\\""}}]
+            """;
+        String response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/");
+        // every line is indented like the closing quotes, and the final backslash keeps the block from
+        // ending with a newline
+        Assertions.assertTrue(response.replaceAll("\n +", "\n").contains("""
+            .query(\"""
+            SELECT 1
+            FROM "t"\\
+            \""")"""), response);
+    }
+
+    @Test
+    public void jsonDataTextBlockKeepsBackslashes() {
+        String req = """
+            [{"api":"inference.put","params":{"task_type":"text_embedding","inference_id":"x"},
+              "body":{"service":"custom","service_settings":{"url":"http://u",
+                "request":"{\\"input\\": ${input}}",
+                "response":{"json_parser":{"text_embeddings":"$.data"}}}}}]
+            """;
+        String response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/");
+        Assertions.assertTrue(response.contains("""
+            "{\\\\"input\\\\": ${input}}\""""), response);
+    }
+
     //@Test
     public void ndjsonNotSupported() {
         // STILL BROKEN. it's ndjson, java client currently does not support ndjson deserialization.
