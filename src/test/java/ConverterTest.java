@@ -119,15 +119,68 @@ public class ConverterTest {
             "{\\\\"input\\\\": ${input}}\""""), response);
     }
 
-    //@Test
-    public void ndjsonNotSupported() {
-        // STILL BROKEN. it's ndjson, java client currently does not support ndjson deserialization.
+    @Test
+    public void bulkUsesTheIngester() {
+        String req = """
+            [{"api":"bulk","params":{},"query":{},"body":[
+              {"index":{"_index":"test","_id":"1"}},{"field1":"value1"},
+              {"delete":{"_index":"test","_id":"2"}},
+              {"update":{"_id":"1","_index":"test","retry_on_conflict":3}},{"doc":{"field2":"value2"}},
+              {"create":{"_index":"test","_id":"3","dynamic_templates":{"loc":"geo_point"}}},{"field1":"value3"}
+            ]}]
+            """;
+        // compared without whitespace, which only depends on the formatter
+        String response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/")
+            .replaceAll("\\s+", "");
+        Assertions.assertTrue(response.startsWith(
+            "try(BulkIngester<Void>ingester=BulkIngester.of(b->b.client(client))){"), response);
+        Assertions.assertTrue(response.contains("ingester.add(o->o.delete(d->d.id(\"2\").index(\"test\")));"),
+            response);
+        Assertions.assertTrue(response.contains(".retryOnConflict(3).id(\"1\").index(\"test\")));"), response);
+        Assertions.assertTrue(response.contains(".dynamicTemplates(\"loc\",\"geo_point\")"), response);
+        Assertions.assertEquals(4, response.split("ingester\\.add\\(").length - 1, response);
+        Assertions.assertTrue(response.endsWith("}"), response);
+    }
+
+    @Test
+    public void bulkRejectsWhatTheClientCantSend() {
+        for (String body : new String[]{
+            "[{\"update\":{\"_id\":\"1\",\"_source\":true}},{\"doc\":{}}]", // no _source on update actions
+            "[{\"index\":{\"_id\":\"1\"}}]", // index without a document
+            "[{\"upsert\":{\"_id\":\"1\"}},{}]" // not a bulk action
+        }) {
+            String req = "[{\"api\":\"bulk\",\"body\":" + body + "}]";
+            Assertions.assertThrows(RuntimeException.class,
+                () -> new RequestConverter().convertToDsl(req, false, "http://localhost:9200/"), body);
+        }
+    }
+
+    @Test
+    public void msearch() {
         String req = "[{\"api\":\"msearch\",\"params\":{\"index\":\"my-index-000001\"},\"body\":[{}," +
                      "{\"query\":{\"match\":{\"message\":\"this is a test\"}}}," +
                      "{\"index\":\"my-index-000002\"},{\"query\":{\"match_all\":{}}}]}]\n";
-        RequestConverter requestConverter = new RequestConverter();
-        String response = requestConverter.convertToDsl(req, false, "http://localhost:9200/");
-        System.out.println(response);
+        String response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/")
+            .replaceAll("\\s+", "");
+        Assertions.assertTrue(response.startsWith("client.msearch(m->m.index(\"my-index-000001\")"), response);
+        Assertions.assertTrue(response.contains(".searches(List.of(RequestItem.of(r->r.header(h->h)"), response);
+        Assertions.assertTrue(response.contains(".header(h->h.index(\"my-index-000002\"))"), response);
+        Assertions.assertTrue(response.contains(".matchAll(ma->ma)"), response);
+
+        // a header without its body
+        String odd = "[{\"api\":\"msearch\",\"body\":[{},{\"query\":{\"match_all\":{}}},{}]}]";
+        Assertions.assertThrows(RuntimeException.class,
+            () -> new RequestConverter().convertToDsl(odd, false, "http://localhost:9200/"));
+    }
+
+    @Test
+    public void msearchTemplate() {
+        String req = "[{\"api\":\"msearch_template\",\"params\":{\"index\":\"my-index\"},\"body\":[{}," +
+                     "{\"id\":\"my-search-template\",\"params\":{\"query_string\":\"hello world\"}}]}]";
+        String response = new RequestConverter().convertToDsl(req, false, "http://localhost:9200/")
+            .replaceAll("\\s+", "");
+        Assertions.assertTrue(response.startsWith("client.msearchTemplate(m->m.index(\"my-index\")"), response);
+        Assertions.assertTrue(response.contains(".id(\"my-search-template\")"), response);
     }
 
     @Test
