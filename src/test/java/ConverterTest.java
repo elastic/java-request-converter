@@ -28,6 +28,15 @@ import java.io.IOException;
 public class ConverterTest {
 
     @Test
+    public void requestsFromStdin() throws IOException {
+        String json = "[{\"api\":\"search\",\"body\":{\"query\":{\"match\":{\"title\":\"caf\u00e9\"}}}}]";
+        java.io.InputStream stdin = new java.io.ByteArrayInputStream(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Assertions.assertEquals(json, org.example.MainAccess.requests("-", stdin));
+        // any other argument is the request list itself
+        Assertions.assertEquals(json, org.example.MainAccess.requests(json, java.io.InputStream.nullInputStream()));
+    }
+
+    @Test
     public void unsupportedEndpoint() {
         // no such subclient, and no such method on the main client
         for (String api : new String[]{"no_such_namespace.get", "indices.no_such_api", "no_such_api"}) {

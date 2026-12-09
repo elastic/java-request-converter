@@ -118,6 +118,12 @@ The jar accepts two more arguments:
 * a boolean, if `true` the converter will return a full class instead of just single requests, complete with imports and the client setup.
 * a string which will be used as server url in case the previous arg is `true`
 
+Pass `-` as the first argument to read the json requests from stdin instead, as UTF-8. That avoids escaping them, the size limit on a command-line argument, and the locale's charset, which the JVM uses to decode arguments:
+
+```shell
+echo '[{"api":"info"}]' | java -jar java-request-converter-1.0.0.jar - true http://localhost:9200
+```
+
 Of course the jar can also be run with `java -jar`, but it's not really recommended since the json requests will have to be all escaped, for example:
 
 ```shell
