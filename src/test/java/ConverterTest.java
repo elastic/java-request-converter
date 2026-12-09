@@ -174,6 +174,22 @@ public class ConverterTest {
     }
 
     @Test
+    public void msearchAndMsearchTemplateInOneClass() {
+        // two different RequestItem classes in one complete class: one is imported, the other qualified
+        String req = """
+            [{"api":"msearch","params":{"index":"a"},"body":[{},{"query":{"match_all":{}}},{},{"size":1}]},
+             {"api":"msearch_template","params":{"index":"b"},"body":[{},{"id":"t1"},{},{"id":"t2"}]}]
+            """;
+        String response = new RequestConverter().convertToDsl(req, true, "http://localhost:9200/");
+        Assertions.assertTrue(response.contains("import co.elastic.clients.elasticsearch.core.msearch.RequestItem;"),
+            response);
+        Assertions.assertFalse(
+            response.contains("import co.elastic.clients.elasticsearch.core.msearch_template.RequestItem;"), response);
+        Assertions.assertTrue(response.replaceAll("\\s+", "")
+            .contains("co.elastic.clients.elasticsearch.core.msearch_template.RequestItem.of("), response);
+    }
+
+    @Test
     public void msearchTemplate() {
         String req = "[{\"api\":\"msearch_template\",\"params\":{\"index\":\"my-index\"},\"body\":[{}," +
                      "{\"id\":\"my-search-template\",\"params\":{\"query_string\":\"hello world\"}}]}]";

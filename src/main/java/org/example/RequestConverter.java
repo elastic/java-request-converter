@@ -66,6 +66,7 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -88,6 +89,8 @@ public class RequestConverter {
     static boolean complete = false;
 
     Set<String> imports;
+    // Imported classes by simple name, so that a second class with the same name is written qualified.
+    Map<String, String> importedClasses;
 
     public static final String fullExampleClass = """
                 import co.elastic.clients.elasticsearch.ElasticsearchClient;
@@ -115,6 +118,7 @@ public class RequestConverter {
         // setting global variables
         this.complete = complete;
         imports = new HashSet<>();
+        importedClasses = new HashMap<>();
 
         // parsing list of separate json requests from the common request-converter
         List<Request> requestList = getJsonData(requests);
@@ -692,21 +696,30 @@ public class RequestConverter {
     private void buildFromRequest(Object object, String name, StringBuilder writer, int depth) {
         if (handleDataTypes(object, name, writer, depth, true, false)) return;
         {
-            if (complete) {
-                imports.add("import " + object.getClass().getName() + ";");
-            }
             // Build element like Query.of(..)
             String className = object.getClass().getSimpleName();
+            String reference = className;
+            if (complete) {
+                // Two classes with the same name can't both be imported, like the RequestItem of msearch and of
+                // msearch_template in one class: the second one is written qualified.
+                String fqn = object.getClass().getName();
+                String imported = importedClasses.putIfAbsent(className, fqn);
+                if (imported == null || imported.equals(fqn)) {
+                    imports.add("import " + fqn + ";");
+                } else {
+                    reference = object.getClass().getCanonicalName();
+                }
+            }
             // TODO THIS SHOULD BE FIXED IN THE JAVA CLIENT
             if (className.equals("QueryRule")) {
-                writer.append(className)
+                writer.append(reference)
                     .append(".queryRuleOf(");
             } else if (className.equals("RoleDescriptor")) {
-                writer.append(className)
+                writer.append(reference)
                     .append(".roleDescriptorOf(");
             }
             else {
-                writer.append(className)
+                writer.append(reference)
                     .append(".of(");
             }
             buildRecursive(object, Introspector.decapitalize(className), writer, depth + 1, false, false);
