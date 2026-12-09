@@ -19,20 +19,24 @@
 
 package org.example;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+
 public class Main {
 
     // Exit status when the Java client has no method for the endpoint. Any other failure exits with 1.
     static final int UNSUPPORTED_ENDPOINT = 2;
 
-    // First param: request list
+    // First param: request list, or "-" to read it from stdin
     // Second param: boolean complete
     // Third param: elastic server url
-    public static void main(String[] args) {
+    public static void main(String[] args) throws IOException {
 
         if (args.length == 0) {
             return;
         }
-        String requests = args[0];
+        String requests = requests(args[0], System.in);
         boolean complete = false;
         String elasticUrl = "http://localhost:9200";
         if (args.length > 1) {
@@ -48,5 +52,11 @@ public class Main {
             System.err.println(e.getMessage());
             System.exit(UNSUPPORTED_ENDPOINT);
         }
+    }
+
+    // The request list from the first argument, or from stdin as UTF-8 when it is "-". Stdin has no size
+    // limit and no dependency on the locale's charset, unlike a command-line argument.
+    static String requests(String arg, InputStream stdin) throws IOException {
+        return arg.equals("-") ? new String(stdin.readAllBytes(), StandardCharsets.UTF_8) : arg;
     }
 }
