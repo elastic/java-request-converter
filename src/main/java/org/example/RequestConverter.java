@@ -59,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.Set;
 import java.util.Stack;
 import java.util.StringJoiner;
@@ -291,12 +292,21 @@ public class RequestConverter {
         }
     }
 
-    private void fillBuilderEnum(Object builder, Map.Entry<String, Object> entry, Field field) throws IllegalAccessException, ClassNotFoundException {
-        Class<? extends Enum> en = (Class<? extends Enum>) field.getType();
-        // all enums in the java client have first capital letter and then lowercase
-        String enumValue = snakeToCamelCapitalized(entry.getValue().toString());
-        field.set(builder, Enum.valueOf((Class<? extends Enum>) Class.forName(en.getName()),
-            enumValue));
+    private void fillBuilderEnum(Object builder, Map.Entry<String, Object> entry, Field field) throws IllegalAccessException {
+        field.set(builder, enumConstant(field.getType(), entry.getValue().toString()));
+    }
+
+    // The enum constant for a value as Elasticsearch writes it: its JSON value or one of its aliases,
+    // like "chat_completion" for TaskType.ChatCompletion or "s" for CatAnomalyDetectorColumn.State.
+    static Object enumConstant(Class<?> type, String value) {
+        for (Object constant : type.getEnumConstants()) {
+            JsonEnum e = (JsonEnum) constant;
+            if (e.jsonValue().equalsIgnoreCase(value)
+                || (e.aliases() != null && Arrays.stream(e.aliases()).anyMatch(value::equalsIgnoreCase))) {
+                return constant;
+            }
+        }
+        throw new IllegalArgumentException("No " + type.getSimpleName() + " value: " + value);
     }
 
     private void fillBuilderList(Object builder, Map.Entry<String, Object> entry, Field field) throws IllegalAccessException, ClassNotFoundException {
@@ -306,30 +316,12 @@ public class RequestConverter {
             Type innerType = ptype.getActualTypeArguments()[0];
             if (Arrays.stream(((Class) innerType).getInterfaces()).anyMatch(i -> i.getSimpleName().equals(
                 "JsonEnum"))) {
-                Class<? extends Enum> en = (Class<? extends Enum>) innerType;
                 Object value = entry.getValue();
-                // could be a comma separated list of enums
-                if (value instanceof List list) {
-                    List splitEnums = list.stream()
-                        // all enums in the java client have first capital letter and then
-                        // lowercase
-                        .map(snake -> snakeToCamelCapitalized((String) snake))
-                        .map(e -> {
-                            try {
-                                return Enum.valueOf((Class<? extends Enum>) Class.forName(en.getName()),
-                                    (String) e);
-                            } catch (ClassNotFoundException ex) {
-                                throw new RuntimeException(ex);
-                            }
-                        }).toList();
-                    field.set(builder, splitEnums);
-                } else {
-                    // single enum
-                    String enumValue = snakeToCamelCapitalized(entry.getValue().toString());
-                    field.set(builder,
-                        List.of(Enum.valueOf((Class<? extends Enum>) Class.forName(en.getName()),
-                            enumValue)));
-                }
+                // a list, or a comma separated list in a string
+                List<?> values = value instanceof List list ? list : Arrays.asList(value.toString().split(","));
+                field.set(builder, values.stream()
+                    .map(v -> enumConstant((Class<?>) innerType, v.toString().trim()))
+                    .toList());
             } else {
                 // check if comma separated list of values
                 String[] values = entry.getValue().toString().split(",");
@@ -376,10 +368,6 @@ public class RequestConverter {
         return CaseUtils.toCamelCase(snake, false, '_');
     }
 
-    // for enums
-    private String snakeToCamelCapitalized(String snake) {
-        return CaseUtils.toCamelCase(snake, true, '_');
-    }
 
     private String buildDslString(RequestBase request, String clientName, String methodName,
                                   String elasticsearchUrl) {
@@ -649,11 +637,22 @@ public class RequestConverter {
         }
     }
 
+    // Queries are written as text blocks to keep them readable. Every line gets the same indent, which
+    // the text block strips, and the final `\` keeps it from adding a newline at the end. A text block
+    // also strips trailing spaces, so a string with any is written as a plain string instead.
     private void handleBlockString(Object string, StringBuilder writer, int depth, boolean inListOrMap) {
+        String text = string.toString();
+        if (text.contains("\r") || Pattern.compile("[ \t]$", Pattern.MULTILINE).matcher(text).find()) {
+            handleString(text, writer, inListOrMap);
+            return;
+        }
         writer.append("\"\"\"\n");
-        indent(writer, depth);
-        writer.append(string);
-        writer.append("\n");
+        for (String line : text.split("\n", -1)) {
+            indent(writer, depth);
+            writer.append(textBlockContent(line)).append("\n");
+        }
+        writer.setLength(writer.length() - 1);
+        writer.append("\\\n");
         indent(writer, depth);
         writer.append("\"\"\"");
         if (!inListOrMap) {
@@ -662,12 +661,40 @@ public class RequestConverter {
     }
 
     private void handleString(Object string, StringBuilder writer, boolean inListOrMap) {
-        writer.append("\"")
-            .append(string)
-            .append("\"");
+        writer.append(javaString(string.toString()));
         if (!inListOrMap) {
             writer.append(")");
         }
+    }
+
+    // A Java string literal with the value `s`.
+    static String javaString(String s) {
+        StringBuilder b = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            switch (c) {
+                case '"' -> b.append("\\\"");
+                case '\\' -> b.append("\\\\");
+                case '\n' -> b.append("\\n");
+                case '\r' -> b.append("\\r");
+                case '\t' -> b.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        b.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        b.append(c);
+                    }
+                }
+            }
+        }
+        return b.append('"').toString();
+    }
+
+    // Text block content with the value `s`: a backslash or `"""` would otherwise be read as an escape
+    // or the end of the block.
+    static String textBlockContent(String s) {
+        // Escaping the last quote of each """ leaves at most two unescaped quotes in a row, also in runs of four
+        // or more quotes, where escaping the first one would leave three.
+        return s.replace("\\", "\\\\").replace("\"\"\"", "\"\"\\\"");
     }
 
     // making whatever is in the value compliant with json by using block quotes
@@ -680,12 +707,10 @@ public class RequestConverter {
         // there's quotes in between the json
         if (json.toString().split("\"").length > 2) {
             writer.append("\"\"\"\n")
-                .append(json)
+                .append(textBlockContent(json.toString()))
                 .append("\n\"\"\"");
         } else {
-                writer.append("\"")
-                .append(json.toString().replaceAll("\"", "\\\\\""))
-                .append("\"");
+            writer.append(javaString(json.toString()));
         }
         writer.append(")");
         if (!inListOrMap) {
@@ -721,9 +746,7 @@ public class RequestConverter {
             } else {
                 writer.append("FieldValue.of(");
                 if (result instanceof String) {
-                    writer.append("\"")
-                        .append(result)
-                        .append("\"");
+                    writer.append(javaString((String) result));
                 } else {
                     writer.append(result);
                 }
@@ -748,9 +771,7 @@ public class RequestConverter {
             String nameValue = (String) name.get(fieldValue);
 
             writer.append("NamedValue.of(")
-                .append("\"")
-                .append(nameValue)
-                .append("\"")
+                .append(javaString(nameValue))
                 .append(",");
 
             Field object = fieldValue.getClass().getDeclaredField("value");
@@ -886,9 +907,7 @@ public class RequestConverter {
             StringJoiner listJoiner = new StringJoiner(",", "Map.of(", ")");
             for (Map.Entry<String, Object> entry : ((Map<String, Object>) map).entrySet()) {
                 StringBuilder listBuilder = new StringBuilder();
-                listBuilder.append("\"");
-                listBuilder.append(entry.getKey());
-                listBuilder.append("\", ");
+                listBuilder.append(javaString(entry.getKey())).append(", ");
                 buildFromRequest(entry.getValue(), name, listBuilder, depth);
                 listJoiner.add(listBuilder.toString());
             }
@@ -899,9 +918,8 @@ public class RequestConverter {
         }
         // need to extrapolate single element
         else {
-            writer.append("\"")
-                .append(((Map<?, ?>) map).keySet().iterator().next())
-                .append("\", ");
+            writer.append(javaString(((Map<?, ?>) map).keySet().iterator().next().toString()))
+                .append(", ");
             buildRecursive(((Map<?, ?>) map).entrySet().iterator().next().getValue(), name,
                 writer,
                 depth, inListOrMap, true);
