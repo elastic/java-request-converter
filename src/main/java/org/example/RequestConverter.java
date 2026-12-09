@@ -27,7 +27,18 @@ import co.elastic.clients.elasticsearch._types.Time;
 import co.elastic.clients.elasticsearch.async_search.SubmitRequest;
 import co.elastic.clients.elasticsearch.cat.CatRequestBase;
 import co.elastic.clients.elasticsearch.core.SearchRequest;
+import co.elastic.clients.elasticsearch.core.MsearchRequest;
+import co.elastic.clients.elasticsearch.core.MsearchTemplateRequest;
 import co.elastic.clients.elasticsearch.core.UpdateRequest;
+import co.elastic.clients.elasticsearch.core.msearch.MultisearchHeader;
+import co.elastic.clients.elasticsearch.core.msearch_template.TemplateConfig;
+import co.elastic.clients.elasticsearch.core.search.SearchRequestBody;
+import co.elastic.clients.elasticsearch.core.bulk.BulkOperation;
+import co.elastic.clients.elasticsearch.core.bulk.CreateOperation;
+import co.elastic.clients.elasticsearch.core.bulk.DeleteOperation;
+import co.elastic.clients.elasticsearch.core.bulk.IndexOperation;
+import co.elastic.clients.elasticsearch.core.bulk.UpdateAction;
+import co.elastic.clients.elasticsearch.core.bulk.UpdateOperation;
 import co.elastic.clients.json.JsonData;
 import co.elastic.clients.json.JsonEnum;
 import co.elastic.clients.json.JsonpDeserializer;
@@ -38,6 +49,7 @@ import co.elastic.clients.util.DateTime;
 import co.elastic.clients.util.NamedValue;
 import co.elastic.clients.util.Pair;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.json.Json;
 import jakarta.json.stream.JsonParser;
@@ -54,13 +66,17 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.Stack;
 import java.util.StringJoiner;
 
@@ -73,6 +89,8 @@ public class RequestConverter {
     static boolean complete = false;
 
     Set<String> imports;
+    // Imported classes by simple name, so that a second class with the same name is written qualified.
+    Map<String, String> importedClasses;
 
     public static final String fullExampleClass = """
                 import co.elastic.clients.elasticsearch.ElasticsearchClient;
@@ -100,6 +118,7 @@ public class RequestConverter {
         // setting global variables
         this.complete = complete;
         imports = new HashSet<>();
+        importedClasses = new HashMap<>();
 
         // parsing list of separate json requests from the common request-converter
         List<Request> requestList = getJsonData(requests);
@@ -109,6 +128,10 @@ public class RequestConverter {
             for (Request request : requestList) {
 
                 String apiName = request.api();
+                if (apiName.equals("bulk")) {
+                    convertionResults.add(buildBulkIngester(request));
+                    continue;
+                }
                 // understand if direct call (like search) or subclient call (like ingest.put_pipeline)
                 String[] apiPath = apiName.split("\\.");
 
@@ -170,6 +193,139 @@ public class RequestConverter {
         }
 
         return Roaster.format(finalResult);
+    }
+
+    // The items of an msearch NDJSON body: a header line and a body line for each search.
+    static <B, T> List<T> msearchItems(JsonNode lines, JsonpDeserializer<B> bodyDeserializer,
+                                       BiFunction<MultisearchHeader, B, T> item) {
+        if (!lines.isArray() || lines.size() % 2 != 0) {
+            throw new IllegalArgumentException("An msearch body must be pairs of header and body lines");
+        }
+        List<T> items = new ArrayList<>();
+        for (int i = 0; i < lines.size(); i += 2) {
+            items.add(item.apply(readJson(lines.get(i), MultisearchHeader._DESERIALIZER),
+                readJson(lines.get(i + 1), bodyDeserializer)));
+        }
+        return items;
+    }
+
+    private static <T> T readJson(JsonNode json, JsonpDeserializer<T> deserializer) {
+        return deserializer.deserialize(Json.createParser(new StringReader(json.toString())),
+            SimpleJsonpMapper.INSTANCE);
+    }
+
+    // Bulk requests are written with the bulk ingester, which is how the Java client recommends sending
+    // them. The client can't read a bulk body from JSON, so each operation is built from its NDJSON lines.
+    private String buildBulkIngester(Request request) throws Exception {
+        if ((request.params() != null && !request.params().isEmpty())
+            || (request.query() != null && !request.query().isEmpty())) {
+            // shortcut: URL parameters would go in the ingester's globalSettings, no example has any yet
+            throw new IllegalArgumentException("Bulk requests with URL parameters are not supported yet");
+        }
+        if (complete) {
+            imports.add("import co.elastic.clients.elasticsearch._helpers.bulk.BulkIngester;");
+        }
+        StringBuilder writer = new StringBuilder("try (BulkIngester<Void> ingester = BulkIngester.of(b -> b.client(")
+            .append(DEFAULT_CLIENT_NAME)
+            .append("))) {");
+        for (BulkOperation operation : bulkOperations(request.body())) {
+            alreadyUsedLambdaNames = new Stack<>();
+            writer.append("\n");
+            indent(writer, 1);
+            writer.append("ingester.add(");
+            // closes ingester.add( as it closes a field of a request
+            buildRecursive(operation, "op", writer, 2, false, false);
+            writer.append(";");
+        }
+        return writer.append("\n}").toString();
+    }
+
+    // The operations of a bulk body: an action line, followed by a document line except for delete.
+    static List<BulkOperation> bulkOperations(JsonNode body) throws Exception {
+        if (body == null || !body.isArray()) {
+            throw new IllegalArgumentException("A bulk body must be a list of NDJSON lines");
+        }
+        List<BulkOperation> operations = new ArrayList<>();
+        Iterator<JsonNode> lines = body.iterator();
+        while (lines.hasNext()) {
+            JsonNode action = lines.next();
+            if (!action.isObject() || action.size() != 1) {
+                throw new IllegalArgumentException("Invalid bulk action: " + action);
+            }
+            String type = action.fieldNames().next();
+            JsonNode metadata = action.get(type);
+            if (!type.equals("delete") && !lines.hasNext()) {
+                throw new IllegalArgumentException("Bulk " + type + " action without a document: " + action);
+            }
+            operations.add(switch (type) {
+                case "index" -> {
+                    IndexOperation.Builder<JsonData> op = setBulkMetadata(new IndexOperation.Builder<>(), metadata);
+                    JsonData document = JsonData.fromJson(lines.next().toString());
+                    yield BulkOperation.of(b -> b.index(op.document(document).build()));
+                }
+                case "create" -> {
+                    CreateOperation.Builder<JsonData> op = setBulkMetadata(new CreateOperation.Builder<>(), metadata);
+                    JsonData document = JsonData.fromJson(lines.next().toString());
+                    yield BulkOperation.of(b -> b.create(op.document(document).build()));
+                }
+                case "update" -> {
+                    UpdateOperation.Builder<JsonData, JsonData> op =
+                        setBulkMetadata(new UpdateOperation.Builder<>(), metadata);
+                    UpdateAction<JsonData, JsonData> updateAction = readJson(lines.next(),
+                        UpdateAction.createUpdateActionDeserializer(JsonData._DESERIALIZER, JsonData._DESERIALIZER));
+                    yield BulkOperation.of(b -> b.update(op.action(updateAction).build()));
+                }
+                case "delete" -> {
+                    DeleteOperation.Builder op = setBulkMetadata(new DeleteOperation.Builder(), metadata);
+                    yield BulkOperation.of(b -> b.delete(op.build()));
+                }
+                default -> throw new IllegalArgumentException("Unknown bulk action: " + type);
+            });
+        }
+        return operations;
+    }
+
+    // Sets each field of a bulk action, like "_index" or "retry_on_conflict", with the builder's setter.
+    static <B> B setBulkMetadata(B builder, JsonNode metadata) throws Exception {
+        Iterator<Map.Entry<String, JsonNode>> fields = metadata.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> field = fields.next();
+            String name = CaseUtils.toCamelCase(field.getKey().replaceFirst("^_", ""), false, '_');
+            boolean set = false;
+            for (Method setter : builder.getClass().getMethods()) {
+                if (setter.getName().equals(name) && setter.getParameterCount() == 1) {
+                    Object value = bulkMetadataValue(setter.getParameterTypes()[0], field.getValue());
+                    if (value != null) {
+                        setter.invoke(builder, value);
+                        set = true;
+                        break;
+                    }
+                }
+            }
+            if (!set) {
+                throw new IllegalArgumentException("The Java client has no bulk action field " + field.getKey());
+            }
+        }
+        return builder;
+    }
+
+    private static Object bulkMetadataValue(Class<?> type, JsonNode value) {
+        if (type == String.class) {
+            return value.asText();
+        } else if (type == Long.class) {
+            return value.asLong();
+        } else if (type == Integer.class) {
+            return value.asInt();
+        } else if (type == Boolean.class) {
+            return value.asBoolean();
+        } else if (type.isEnum() && JsonEnum.class.isAssignableFrom(type)) {
+            return enumConstant(type, value.asText());
+        } else if (type == Map.class && value.isObject()) {
+            Map<String, String> map = new LinkedHashMap<>();
+            value.fields().forEachRemaining(e -> map.put(e.getKey(), e.getValue().asText()));
+            return map;
+        }
+        return null;
     }
 
     private List<Request> getJsonData(String jsonRequests) {
@@ -281,6 +437,20 @@ public class RequestConverter {
             }
         }
         if (request.body() != null && !request.body().isEmpty()) {
+            // msearch bodies are NDJSON, a header line and a body line per search, which the client can't
+            // read from JSON: each pair is read into a request item.
+            if (builder instanceof MsearchRequest.Builder msearch) {
+                msearch.searches(msearchItems(request.body(), SearchRequestBody._DESERIALIZER,
+                    (header, body) -> co.elastic.clients.elasticsearch.core.msearch.RequestItem.of(r -> r
+                        .header(header).body(body))));
+                return;
+            }
+            if (builder instanceof MsearchTemplateRequest.Builder msearchTemplate) {
+                msearchTemplate.searchTemplates(msearchItems(request.body(), TemplateConfig._DESERIALIZER,
+                    (header, body) -> co.elastic.clients.elasticsearch.core.msearch_template.RequestItem.of(r -> r
+                        .header(header).body(body))));
+                return;
+            }
             try {
                 Method withJson = builder.getClass().getMethod("withJson", JsonParser.class,
                     JsonpMapper.class);
@@ -526,21 +696,30 @@ public class RequestConverter {
     private void buildFromRequest(Object object, String name, StringBuilder writer, int depth) {
         if (handleDataTypes(object, name, writer, depth, true, false)) return;
         {
-            if (complete) {
-                imports.add("import " + object.getClass().getName() + ";");
-            }
             // Build element like Query.of(..)
             String className = object.getClass().getSimpleName();
+            String reference = className;
+            if (complete) {
+                // Two classes with the same name can't both be imported, like the RequestItem of msearch and of
+                // msearch_template in one class: the second one is written qualified.
+                String fqn = object.getClass().getName();
+                String imported = importedClasses.putIfAbsent(className, fqn);
+                if (imported == null || imported.equals(fqn)) {
+                    imports.add("import " + fqn + ";");
+                } else {
+                    reference = object.getClass().getCanonicalName();
+                }
+            }
             // TODO THIS SHOULD BE FIXED IN THE JAVA CLIENT
             if (className.equals("QueryRule")) {
-                writer.append(className)
+                writer.append(reference)
                     .append(".queryRuleOf(");
             } else if (className.equals("RoleDescriptor")) {
-                writer.append(className)
+                writer.append(reference)
                     .append(".roleDescriptorOf(");
             }
             else {
-                writer.append(className)
+                writer.append(reference)
                     .append(".of(");
             }
             buildRecursive(object, Introspector.decapitalize(className), writer, depth + 1, false, false);
