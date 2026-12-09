@@ -871,7 +871,9 @@ public class RequestConverter {
     // Text block content with the value `s`: a backslash or `"""` would otherwise be read as an escape
     // or the end of the block.
     static String textBlockContent(String s) {
-        return s.replace("\\", "\\\\").replace("\"\"\"", "\\\"\"\"");
+        // Escaping the last quote of each """ leaves at most two unescaped quotes in a row, also in runs of four
+        // or more quotes, where escaping the first one would leave three.
+        return s.replace("\\", "\\\\").replace("\"\"\"", "\"\"\\\"");
     }
 
     // making whatever is in the value compliant with json by using block quotes

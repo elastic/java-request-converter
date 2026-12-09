@@ -107,6 +107,15 @@ public class ConverterTest {
     }
 
     @Test
+    public void textBlockEscapesRunsOfQuotes() {
+        // runs of three to six quotes never leave three unescaped quotes, which would end the block
+        for (int n = 3; n <= 6; n++) {
+            String content = org.example.RequestConverterAccess.textBlockContent("SELECT '" + "\"".repeat(n) + "'");
+            Assertions.assertFalse(content.replace("\\\"", "X").contains("\"\"\""), content);
+        }
+    }
+
+    @Test
     public void jsonDataTextBlockKeepsBackslashes() {
         String req = """
             [{"api":"inference.put","params":{"task_type":"text_embedding","inference_id":"x"},
